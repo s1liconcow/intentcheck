@@ -166,7 +166,8 @@ def comment(repo: str, number: int, text: str, create: bool) -> None:
             api("POST", f"/repos/{repo}/issues/{number}/comments", body)
     except (urllib.error.URLError, OSError) as e:
         # A PR from a fork gets a read-only token. The report is in the job summary either way
-        print(f"::warning::IntentCheck could not comment on the PR ({e}). The job needs `pull-requests: write`.")
+        hint = " The job needs `pull-requests: write`." if getattr(e, "code", 0) == 403 else ""
+        print(f"::warning::IntentCheck could not comment on the PR ({e}).{hint}")
 
 
 if __name__ == "__main__":
