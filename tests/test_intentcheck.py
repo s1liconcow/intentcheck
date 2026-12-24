@@ -1,13 +1,16 @@
+import base64
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from intentcheck import compare, logs, report
+from intentcheck import compare, logs, record, report
 from intentcheck.patches import PatchError, apply_chunks, apply_unified, parse_apply_patch
-from intentcheck.replay import Replayer
+from intentcheck.replay import Replayer, load_recording
 from intentcheck.sandbox import Sandbox
 
 FIX = Path(__file__).parent / "fixtures"
@@ -93,7 +96,7 @@ class Drift(Case):
     def test_hand_edit_after_the_session(self):
         r = self.check(claude(self.EDIT), self.commit({"calc.py": FIXED + "\nprint('by hand')\n"}))
         self.assertEqual(r["verdict"], "drift")
-        self.assertEqual(r["lines"], {"total": 4, "reproduced": 2, "percent": 50.0})
+        self.assertEqual(r["lines"], {"total": 4, "reproduced": 2, "recorded": 0, "percent": 50.0})
         self.assertIn("by hand", r["files"][0]["drift"])
 
     def test_file_the_session_never_touched(self):
@@ -140,6 +143,105 @@ class Drift(Case):
             r.pop("cwd")
         r = self.check(rows, self.commit({"d/f": "hi\n", "g": "hi\n", "h": "hi\n"}), mount="/repo")
         self.assertEqual(r["verdict"], "reproduced")
+
+
+class Recording(Case):
+    def hook(self, event, id_, cwd=None, **extra):
+        payload = {"session_id": "s1", "cwd": str(cwd or self.repo), "hook_event_name": event, "tool_name": "Bash",
+                   "tool_use_id": id_, "tool_input": {}, **extra}
+        env = {**os.environ, "XDG_CACHE_HOME": str(self.dir / "cache")}
+        r = subprocess.run([sys.executable, record.__file__], input=json.dumps(payload), text=True, capture_output=True, env=env)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def rows(self):
+        return load_recording(self.repo / ".git/intentcheck/s1.jsonl")
+
+    def bash(self, i, command, exit_code=0):
+        return ("Bash", {"command": command}, {"stdout": ""}, bool(exit_code))
+
+    def test_result_that_can_not_be_reproduced(self):
+        (self.repo / ".gitignore").write_text("secret\n")
+        self.base = self.commit({})
+        self.hook("PreToolUse", "t0")
+        (self.repo / "pkg.lock").write_text("v1\n")
+        (self.repo / "secret").write_text("x")
+        self.hook("PostToolUse", "t0", cwd="/")  # the agent's shell may have left the repository
+        self.assertNotIn("secret", json.dumps(self.rows()))
+        log = claude(self.bash(0, "curl -sf https://example.com -o pkg.lock"))
+        head = self.commit({})
+        self.assertEqual(self.check(log, head)["verdict"], "drift")
+        r = self.check(log, head, recording=self.rows())
+        self.assertEqual((r["verdict"], r["lines"]["reproduced"], r["lines"]["recorded"]), ("recorded", 0, 1))
+        self.assertEqual(r["steps"][0]["recorded"], ["pkg.lock"])
+
+    def test_change_between_calls_is_reported(self):
+        self.hook("PreToolUse", "t0")
+        (self.repo / "a").write_text("a\n")
+        self.hook("PostToolUse", "t0")
+        (self.repo / "hand").write_text("h\n")
+        self.hook("PreToolUse", "t1")
+        self.hook("PostToolUse", "t1")
+        r = self.check(claude(self.bash(0, "echo a > a"), self.bash(1, "ls")), self.commit({}), recording=self.rows())
+        self.assertEqual({f["path"]: f["status"] for f in r["files"]}, {"a": "match", "hand": "unlogged"})
+        self.assertEqual(r["verdict"], "drift")
+
+    def test_uncommitted_work_from_before_the_session(self):
+        (self.repo / "wip").write_text("w\n")
+        self.hook("PreToolUse", "t0")
+        self.hook("PostToolUse", "t0")
+        r = self.check(claude(self.bash(0, "ls")), self.commit({}), recording=self.rows())
+        self.assertEqual(r["files"][0]["status"], "unlogged")
+
+    def test_background_command_is_credited_late(self):
+        self.hook("PreToolUse", "t0")
+        self.hook("PreToolUse", "t1")
+        (self.repo / "out").write_text("o\n")
+        self.hook("PreToolUse", "t2")
+        r = self.check(claude(self.bash(0, "false", 1), self.bash(1, "true"), self.bash(2, "true")), self.commit({}),
+                       recording=self.rows())
+        self.assertEqual(r["verdict"], "recorded")
+
+    def test_call_missing_from_the_log(self):
+        self.hook("PreToolUse", "gone")
+        (self.repo / "a").write_text("a\n")
+        self.hook("PostToolUse", "gone")
+        r = self.check(claude(self.bash(0, "ls")), self.commit({}), recording=self.rows())
+        self.assertEqual(r["files"][0]["status"], "unlogged")
+        self.assertIn("not in the log", r["unlogged_changes"][0]["detail"])
+
+    def test_rerun_side_effects_are_undone(self):
+        self.hook("PreToolUse", "t0")
+        self.hook("PostToolUse", "t0")
+        r = self.check(claude(self.bash(0, "rm calc.py; echo x > junk")), self.commit({"n": "n\n"}), recording=self.rows())
+        self.assertEqual([f["path"] for f in r["files"]], ["n"])
+        self.assertEqual(r["steps"][0]["recorded"], ["calc.py", "junk"])
+
+    def test_repository_is_left_alone(self):
+        (self.repo / "new").write_text("n\n")
+        before = (self.git("status", "--porcelain"), self.git("count-objects"), (self.repo / ".git/index").read_bytes())
+        self.hook("PreToolUse", "t0")
+        self.assertEqual(before, (self.git("status", "--porcelain"), self.git("count-objects"), (self.repo / ".git/index").read_bytes()))
+
+    def test_hostile_paths_are_refused(self):
+        evil = base64.b64encode(b"evil").decode()
+        files = [{"path": p, "mode": "100644", "content": evil} for p in ("../out", "/abs", ".git/config", "d/.GIT/hooks/x")]
+        rows = [{"type": "effect", "id": "t0", "ts": "1", "files": files}]
+        self.check(claude(self.bash(0, "ls")), self.commit({"n": "n\n"}), recording=rows)
+        self.assertEqual([p for p in self.dir.rglob("*") if p.is_file() and p.read_bytes() == b"evil"], [])
+
+    def test_hook_outside_a_repository_is_silent(self):
+        self.hook("PreToolUse", "t0", cwd=self.dir)
+
+    def test_install_keeps_other_hooks_and_runs_once(self):
+        f = self.repo / ".claude/settings.local.json"
+        f.parent.mkdir()
+        f.write_text(json.dumps({"model": "m", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}))
+        record.install("claude", self.repo)
+        once = f.read_text()
+        record.install("claude", self.repo)
+        self.assertEqual(once, f.read_text())
+        s = json.loads(once)
+        self.assertEqual((s["model"], len(s["hooks"]["PreToolUse"]), len(s["hooks"]["PostToolUseFailure"])), ("m", 2, 1))
 
 
 class Isolation(Case):

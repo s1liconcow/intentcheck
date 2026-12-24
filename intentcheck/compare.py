@@ -11,11 +11,12 @@ from .replay import TAG, Replay, git
 @dataclass
 class FileResult:
     path: str
-    status: str  # match | unlogged | differs | missing
+    status: str  # match | recorded | unlogged | differs | missing
     added: int = 0  # lines the PR adds / removes
     removed: int = 0
     explained: int = 0  # of added + removed, how many the replay reproduced
-    backing: dict = field(default_factory=dict)  # added lines by edit / command / snapshot
+    recorded: int = 0  # added lines known only from the hook's recording
+    backing: dict = field(default_factory=dict)  # added lines by edit / command / recorded / snapshot
     hunks: list[dict] = field(default_factory=list)  # {start, lines, step, backing, prompt}
     drift: str = ""  # diff from the rebuilt file to the PR's file
 
@@ -63,9 +64,10 @@ def compare(replay: Replay, repo: Path, base: str, head: str) -> list[FileResult
                 r.drift = sh("diff", "--no-renames", "--no-color", "--no-ext-diff", replay.tree, head, "--", path)
         if not binary and pr_new:
             _blame(sh, replay, head, path, pr_new, prompts, r)
-            if snap := r.backing.get("snapshot"):
-                r.explained = max(0, r.explained - snap)
-                r.status = "unlogged" if r.status == "match" else r.status
+            snap, r.recorded = r.backing.get("snapshot", 0), r.backing.get("recorded", 0)
+            r.explained = max(0, r.explained - snap - r.recorded)
+            if r.status == "match" and (snap or r.recorded):
+                r.status = "unlogged" if snap else "recorded"
         results.append(r)
     return results
 

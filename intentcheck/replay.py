@@ -1,5 +1,7 @@
 """Rebuild a patch by replaying a session's actions on top of the base commit."""
 
+import base64
+import json
 import os
 import subprocess
 from dataclasses import dataclass, field
@@ -13,6 +15,7 @@ from .sandbox import Sandbox
 TAG = "intentcheck:"  # marks our commits, so a base commit titled "edit ..." is not taken for one
 EDIT = "edit"  # the full text is in the log
 COMMAND = "command"  # produced by re-running a logged command
+RECORDED = "recorded"  # a logged command's effect as the hook saw it; re-running did not give the same
 SNAPSHOT = "snapshot"  # only seen in a file state the log recorded; no logged action produced it
 
 
@@ -20,11 +23,12 @@ SNAPSHOT = "snapshot"  # only seen in a file state the log recorded; no logged a
 class Step:
     id: str
     kind: str
-    status: str  # applied | reproduced | differs | failed | skipped
+    status: str  # applied | reproduced | recorded | differs | failed | skipped
     detail: str = ""
     prompt: int | None = None
     command: str = ""
     changed: list[str] = field(default_factory=list)
+    recorded: list[str] = field(default_factory=list)  # files set from the recording, as the re-run got them wrong
 
 
 @dataclass
@@ -43,14 +47,18 @@ def git(*args, cwd=None, env=None, check=True, text=True, input=None):
 
 
 class Shadow:
-    """Our own history of the workspace, one commit per action, out of the agent's reach."""
+    """Our own history of the workspace, one commit per action, out of the agent's reach.
+
+    Objects come from the original repository, never from the workspace: a replayed command could plant
+    forged objects there, and git does not check an object's hash when it reads it.
+    """
 
     def __init__(self, gitdir: Path, work: Path, objects: Path, base: str):
         self.work = work
         git("init", "-q", "--bare", str(gitdir))
         (gitdir / "objects/info/alternates").write_text(f"{objects}\n")
         self.env = {
-            "GIT_DIR": str(gitdir), "GIT_WORK_TREE": str(work), "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_DIR": str(gitdir), "GIT_WORK_TREE": str(work), "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_AUTHOR_NAME": "x", "GIT_AUTHOR_EMAIL": "x", "GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": "x",
         }
         self("config", "core.bare", "false")
@@ -87,8 +95,8 @@ def make_workspace(repo: Path, base: str, work: Path) -> None:
 
 class Replayer:
     def __init__(self, session: Session, repo: Path, base: str, state: Path, mount: str | None = None,
-                 shell: bool = True, timeout: int = 120, toolchains: list[str] = (), pr_paths: list[str] = ()):
-        self.s, self.pr_paths = session, list(pr_paths)
+                 shell: bool = True, timeout: int = 120, toolchains: list[str] = (), pr_paths: list[str] = (), recording: list[dict] = ()):
+        self.s, self.pr_paths, self.recording = session, list(pr_paths), list(recording)
         root = mount or session.cwd
         if not root:
             raise ValueError("the log does not record the repository's path; pass --mount")
@@ -98,7 +106,8 @@ class Replayer:
         self.work = state / "work"
         base = git("rev-parse", f"{base}^{{commit}}", cwd=repo).strip()
         make_workspace(repo, base, self.work)
-        self.shadow = Shadow(state / "shadow.git", self.work, self.work / ".git/objects", base)
+        objects = repo / git("rev-parse", "--git-common-dir", cwd=repo).strip() / "objects"
+        self.shadow = Shadow(state / "shadow.git", self.work, objects.resolve(), base)
         self.sandbox = Sandbox(self.work, str(self.mount), state, timeout, toolchains) if shell else None
         self.shell_cwd = str(self.mount)
         self.unlogged: list[dict] = []
@@ -120,16 +129,85 @@ class Replayer:
     # -- actions -------------------------------------------------------------
 
     def run(self, progress=lambda *_: None) -> Replay:
+        known = {a.id for a in self.s.actions}
+        effects: dict[str, list[dict]] = {}
+        loose = []  # recorded changes that belong to no logged action
+        for row in self.recording:
+            running = [i for i in row.get("running", []) if i in known]
+            if row["type"] == "effect" and row["id"] in known:
+                effects.setdefault(row["id"], []).append(row)
+            elif row["type"] == "between" and running:  # a background command's work, seen late
+                loose.append((row["ts"], RECORDED, running[-1], row["files"], ""))
+            elif row.get("files"):
+                why = {"start": "changed before the session started and was not committed",
+                       "between": "changed between two logged actions, not by the agent",
+                       "effect": "changed by a tool call that is not in the log"}[row["type"]]
+                loose.append((row["ts"] if row["type"] != "start" else "", SNAPSHOT, row.get("next") or row.get("id") or "start",
+                              row["files"], why))
+        loose.sort(key=lambda x: x[0])
+
         steps = []
         for i, a in enumerate(self.s.actions):
             progress(i, len(self.s.actions), a)
+            # A change found just before a call is stamped with that call's id, which orders it exactly
+            while loose and (loose[0][2] == a.id or loose[0][0] <= a.ts):
+                self.adopt_loose(*loose.pop(0))
+            before = self.shadow.tree
             step = {"edit": self.edit, "shell": self.shell}.get(a.kind, self.unsupported)(a)
             step.prompt = a.prompt
             step.changed += self.shadow.commit(f"{TAG}{EDIT if a.kind == 'edit' else COMMAND} {a.id}", self.pr_paths)
+            if a.id in effects:
+                self.settle(step, before, effects[a.id])
             if a.note:
                 step.detail = "; ".join(filter(None, [step.detail, a.note]))
             steps.append(step)
+        for item in loose:
+            self.adopt_loose(*item)
         return Replay(steps, self.shadow.tree, self.shadow, self.unlogged)
+
+    # -- recordings ----------------------------------------------------------
+
+    def settle(self, step: Step, before: str, rows: list[dict]) -> None:
+        """Make the workspace match what the action did in the session."""
+        recorded = {f["path"]: f for row in rows for f in row["files"]}
+        if not any(row.get("running") for row in rows):
+            for path in step.changed:
+                if path not in recorded:  # the re-run changed a file that the original run did not
+                    self.restore(path, before)
+        self.adopt(recorded.values())
+        fixed = self.shadow.commit(f"{TAG}{RECORDED} {step.id}", self.pr_paths)
+        if fixed:
+            step.status = "recorded"
+            step.recorded = fixed
+            step.changed = sorted({*step.changed, *fixed})
+
+    def adopt_loose(self, _ts: str, kind: str, id_: str, files: list[dict], why: str) -> None:
+        self.adopt(files)
+        for path in self.shadow.commit(f"{TAG}{kind} {id_}", self.pr_paths):
+            if kind == SNAPSHOT:
+                self.unlogged.append({"path": path, "step": id_, "detail": why})
+
+    def adopt(self, files) -> None:
+        for f in files:
+            target = self.inside(f["path"])
+            if target is None or f.get("too_big") or f["mode"] == "160000":
+                continue
+            data = base64.b64decode(f["content"]) if "content" in f else None
+            put(target, data, f["mode"])
+
+    def restore(self, path: str, tree: str) -> None:
+        target = self.inside(path)
+        entry = self.shadow("ls-tree", tree, "--", path).split()
+        if target is None:
+            return
+        put(target, self.shadow("cat-file", "blob", entry[2], text=False) if entry else None, entry[0] if entry else "")
+
+    def inside(self, path: str) -> Path | None:
+        """A recorded path in the workspace; recordings are untrusted, so .git and escapes are refused."""
+        parts = PurePosixPath(path).parts
+        if not parts or path.startswith("/") or ".." in parts or any(p.lower() == ".git" for p in parts):
+            return None
+        return self.locate(path, str(self.mount))
 
     def unsupported(self, a: Action) -> Step:
         return Step(a.id, a.kind, "skipped", "this tool can't be replayed")
@@ -239,6 +317,24 @@ class Replayer:
         else:
             step.status = "reproduced"
         return step
+
+
+def load_recording(path: Path) -> list[dict]:
+    rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    return [r for r in rows if r.get("type") in ("start", "between", "effect", "error")]
+
+
+def put(p: Path, data: bytes | None, mode: str) -> None:
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    if data is None or p.is_dir():
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "120000":
+        os.symlink(data, p)
+        return
+    p.write_bytes(data)
+    p.chmod(0o755 if mode == "100755" else 0o644)
 
 
 def read(p: Path) -> str:

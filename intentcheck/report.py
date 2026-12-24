@@ -24,11 +24,13 @@ def build(session: Session, replay: Replay, files: list[FileResult], base: str, 
     backing: Counter = Counter()
     for f in files:
         backing.update(f.backing)
-    exact = all(f.status == "match" for f in files)
+    statuses = {f.status for f in files}
+    verdict = "reproduced" if statuses <= {"match"} else "recorded" if statuses <= {"match", "recorded"} else "drift"
     return {
-        "verdict": "reproduced" if exact else "drift",
+        "verdict": verdict,
         "base": base, "head": head, "agent": session.agent, "session": session.id,
-        "lines": {"total": total, "reproduced": explained, "percent": round(100 * explained / total, 1) if total else 100.0},
+        "lines": {"total": total, "reproduced": explained, "recorded": sum(f.recorded for f in files),
+                  "percent": round(100 * explained / total, 1) if total else 100.0},
         "added_lines_backed_by": dict(backing),
         "files": [asdict(f) for f in files],
         "unlogged_changes": replay.unlogged,
@@ -38,7 +40,7 @@ def build(session: Session, replay: Replay, files: list[FileResult], base: str, 
     }
 
 
-STATUS = {"match": "✅ reproduced", "unlogged": "⚠️ matches, but only from a recorded file state",
+STATUS = {"match": "✅ reproduced", "recorded": "☑️ matches the recording", "unlogged": "⚠️ partly changed outside the logged actions",
           "differs": "❌ differs", "missing": "❌ no logged change"}
 
 
@@ -49,19 +51,29 @@ def markdown(r: dict, max_drift_lines: int = 60) -> str:
     if r["verdict"] == "reproduced":
         out.append(f"**Reproduced.** Replaying the {r['agent']} session on `{r['base'][:9]}` gives exactly this patch "
                    f"({len(r['files'])} files, {n['total']} changed lines).")
+    elif r["verdict"] == "recorded":
+        out.append(f"**Matches the session.** Replaying the {r['agent']} session on `{r['base'][:9]}` reproduces {n['reproduced']} of "
+                   f"{n['total']} changed lines. The other {n['recorded']} match what the hook recorded for logged commands "
+                   "that gave a different result when re-run.")
     else:
         out.append(f"**Drift found.** Replaying the {r['agent']} session on `{r['base'][:9]}` reproduces "
-                   f"{n['reproduced']} of {n['total']} changed lines ({n['percent']}%) and {files_ok} of {len(r['files'])} files.")
+                   f"{n['reproduced']} of {n['total']} changed lines ({n['percent']}%) and {files_ok} of {len(r['files'])} files."
+                   + (f" Another {n['recorded']} lines match the hook's recording." if n["recorded"] else ""))
     out += ["", "| File | Result | Lines reproduced |", "|---|---|---|"]
     for f in sorted(r["files"], key=lambda f: f["status"] == "match"):
         t = f["added"] + f["removed"]
         out.append(f"| `{f['path']}` | {STATUS[f['status']]} | {f['explained']}/{t} |" if t else
                    f"| `{f['path']}` | {STATUS[f['status']]} | binary |")
     b = r["added_lines_backed_by"]
-    names = {"edit": "a logged edit", "command": "a re-run command", "snapshot": "only a recorded file state",
+    names = {"edit": "a logged edit", "command": "a re-run command", "recorded": "a recorded command result", "snapshot": "a change outside the logged actions",
              "unexplained": "nothing in the log", "base": "text already in the base"}
     if b:
         out += ["", "Added lines come from: " + ", ".join(f"{names[k]} ({b[k]})" for k in names if b.get(k)) + "."]
+    used = [s for s in r["steps"] if s["status"] == "recorded"]
+    if used:
+        out += ["", "### Results taken from the recording"]
+        out += [f"- `{one_line(s['command']) or s['id']}`: {', '.join(f'`{c}`' for c in s['recorded'][:5])}"
+                + (f" and {len(s['recorded']) - 5} more" if len(s["recorded"]) > 5 else "") for s in used[:20]]
     drift = [f for f in r["files"] if f["drift"]]
     if drift:
         out += ["", "### Where the PR differs from the session", "`+` is in the PR but not in the replay, `-` is the reverse."]
