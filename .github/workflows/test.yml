@@ -1,0 +1,18 @@
+name: Tests
+on: push
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          python3 -m venv .venv && .venv/bin/pip install -q 'anthropic>=2.25'
+      - run: |
+          .venv/bin/python -m unittest 2>&1 | tee test.log
+          # A failure shows up on the run's page without opening the log
+          if grep -q '^FAILED' test.log; then echo "::error::$(grep -E '^(ERROR|FAIL|FAILED|[A-Za-z]*Error)' test.log | head -20 | tr '\n' ' ')"; exit 1; fi
+          grep -q '^OK' test.log

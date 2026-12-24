@@ -11,7 +11,7 @@ from collections import Counter
 from .compare import FileResult, HUNK
 from .logs import Session
 from .replay import Replay, git
-from .report import redact
+from .report import one_line, plain, redact
 
 MAX_LINES = 200  # per piece; a longer hunk, such as a new file, is judged piece by piece
 MAX_CHARS = 200_000  # of hunks in one request
@@ -234,8 +234,6 @@ def settle(case: dict, replies: list[dict]) -> dict:
 
 def markdown(intent: dict) -> str:
     """The part of the report about intent. What needs a human comes first."""
-    from .report import one_line
-
     where = lambda h: f"`{h['path']}`" + (f" lines {h['start']}-{h['end']}" if h["start"] else "")
     out = ["### What was asked, and what changed", ""]
     if not intent["requests"]:
@@ -270,10 +268,3 @@ def markdown(intent: dict) -> str:
     if partial:
         out += ["", "Only partly shown to the model: " + "; ".join(f"`{h['path']}` ({h['note']})" for h in partial) + "."]
     return "\n".join(out + [""])
-
-
-def plain(s: str) -> str:
-    """Model and log text on one line, unable to add markup or notify anyone when posted."""
-    s = " ".join(redact(s).split())
-    s = s if len(s) <= 300 else s[:299] + "\u2026"
-    return re.sub(r"([<>\[\]*_`|\\])", r"\\\1", s).replace("@", "@\u200b")

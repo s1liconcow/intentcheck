@@ -1,13 +1,12 @@
 import argparse
 import json
-import shutil
 import sys
-import tempfile
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from . import compare, intent, logs, record, report
-from .replay import Replayer, git, load_recording
+from . import check, logs, record
 
 
 def main(argv=None) -> int:
@@ -36,14 +35,30 @@ def main(argv=None) -> int:
     i = sub.add_parser("install", help="record sessions in this checkout from now on")
     i.add_argument("agent", choices=["claude", "codex"])
     i.add_argument("--repo", type=Path, default=Path("."))
+    i.add_argument("--shared", action="store_true", help="write files to commit, so that teammates and cloud sessions record too")
+    i.add_argument("--upload", action="store_true", help="save the session's log for the PR bot whenever the agent pushes")
+    u = sub.add_parser("upload", help="save a session's log for the PR bot now, filed under the current branch")
+    u.add_argument("log", type=Path, help="the session's .jsonl file")
+    u.add_argument("--repo", type=Path, default=Path("."))
+    for p in (i, u):
+        p.add_argument("--store", default="origin", metavar="OWNER/REPO", help="repository to save logs in (default: the PR's own)")
+        p.add_argument("--allow-public", action="store_true", help="save logs even if anyone may be able to read them")
     a = ap.parse_args(argv)
     try:
-        if a.cmd == "install":
-            print(f"Added the recording hook to {record.install(a.agent, a.repo)}")
-            if a.agent == "codex":
-                print("Codex runs it once you trust the project and approve the hook with /hooks.")
-            return 0
-        return check(a)
+        if a.cmd == "check":
+            return run_check(a)
+        upload = a.cmd == "upload" or a.upload
+        if upload and not a.allow_public:
+            allowed(a.store, a.repo)
+        if a.cmd == "upload":
+            root = record.git(a.repo, "rev-parse", "--show-toplevel").decode().strip()
+            branch = record.upload(root, a.store, logs.load([a.log]).id or a.log.stem, a.log)
+            print(f"Saved to {branch}" if branch else "Nothing saved: check out the PR's branch first")
+            return 0 if branch else 2
+        print(f"Added the recording hook to {record.install(a.agent, a.repo, a.store if upload else None, a.shared)}")
+        if a.agent == "codex":
+            print("Codex runs it once you trust the project and approve the hook with /hooks.")
+        return 0
     except (ValueError, RuntimeError, OSError) as e:
         print(f"intentcheck: {e}", file=sys.stderr)
         return 2
@@ -52,53 +67,41 @@ def main(argv=None) -> int:
         return 2
 
 
-def check(a) -> int:
-    if a.keep and a.keep.exists():
-        raise ValueError(f"--keep: {a.keep} already exists")
-    state = a.keep.resolve() if a.keep else Path(tempfile.mkdtemp(prefix="intentcheck-"))
-    state.mkdir(parents=True, exist_ok=True)
-    try:
-        session = logs.load(a.logs)
-        head = git("rev-parse", f"{a.head}^{{commit}}", cwd=a.repo).strip()
-        base = git("merge-base", a.base, head, cwd=a.repo).strip()
-        found = a.repo / git("rev-parse", "--git-common-dir", cwd=a.repo).strip() / "intentcheck" / f"{record.safe_name(session.id)}.jsonl"
-        recordings = a.recording or ([found] if session.id and found.is_file() else [])
-        recording = [row for f in recordings for row in load_recording(f)]
-        session.warnings += [f"the recording has a gap: {r['detail']}" for r in recording if r["type"] == "error"]
-
-        def progress(i, n, act):
-            if a.verbose:
-                print(f"[{i + 1}/{n}] {act.kind} {report.redact(report.one_line(act.command)) or act.id}", file=sys.stderr)
-
-        replay = Replayer(session, a.repo, base, state, a.mount, not a.no_shell, a.timeout, a.toolchain,
-                          compare.pr_paths(a.repo, base, head), recording).run(progress)
-        files = compare.compare(replay, a.repo, base, head)
-        result = report.build(session, replay, files, base, head)
-        failed = None
-        if a.intent or a.intent_prompt or a.intent_answer:
-            case = intent.collect(session, replay, files, base, head)
-            if a.intent_prompt:
-                a.intent_prompt.write_text("\n\n=====\n\n".join([intent.SYSTEM] + [intent.prompt(case, b) for b in intent.batches(case)]))
-            try:
-                if a.intent_answer:
-                    result["intent"] = intent.settle(case, [intent.read_answer(a.intent_answer.read_text())])
-                    result["intent"]["judge"] = f"the file {a.intent_answer.name}"
-                elif a.intent and not a.intent_prompt:
-                    result["intent"] = intent.settle(case, intent.ask_claude(case, a.model, a.effort) if case["requests"] else [])
-                    result["intent"]["judge"] = a.model
-            except (ValueError, RuntimeError, OSError) as e:  # the replay is still worth reporting
-                failed = e
-    finally:
-        if not a.keep:
-            shutil.rmtree(state, ignore_errors=True)
+def run_check(a) -> int:
+    o = check.Options(a.mount, not a.no_shell, a.timeout, a.toolchain, a.intent, a.model, a.effort, a.intent_prompt, a.intent_answer,
+                      a.keep, a.verbose)
+    result = check.run(a.logs, a.repo, a.base, a.head, a.recording, o)
     if a.json:
         a.json.write_text(json.dumps(result, indent=1))
-    print(report.markdown(result))
-    if "intent" in result:
-        print(intent.markdown(result["intent"]))
-    if failed:
-        raise RuntimeError(f"the changes were not checked against the requests: {failed}")
+    print(check.markdown(result))
+    if "intent_error" in result:
+        return 2
     return 1 if result["verdict"] == "drift" else 0
+
+
+def allowed(store: str, repo: Path) -> None:
+    """Session logs hold prompts and command output, so refuse to put them where anyone can read them."""
+    url = record.git(repo, "remote", "get-url", "origin").decode().strip() if store == "origin" else record.store_url(store)
+    if Path(url).exists():
+        return
+    private = is_private(url)
+    if private:
+        return
+    raise ValueError(f"{url} " + ("is public" if private is False else "may be public, its visibility could not be checked")
+                     + ", and anyone who can read it could read the session logs. Give --store OWNER/PRIVATE_REPO, or --allow-public")
+
+
+def is_private(url: str) -> bool | None:
+    if "github.com" not in url:
+        return None
+    request = urllib.request.Request(f"https://api.github.com/repos/{record.slug(url)}", headers={"User-Agent": "intentcheck"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as r:
+            return json.load(r)["private"]
+    except urllib.error.HTTPError as e:
+        return True if e.code == 404 else None  # without credentials a private repository looks missing
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 if __name__ == "__main__":

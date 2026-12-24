@@ -1,0 +1,65 @@
+name: IntentCheck
+description: Replay the agent sessions behind a pull request and report which lines they do not explain
+inputs:
+  github-token:
+    description: Reads the logs and writes the comment
+    default: ${{ github.token }}
+  store:
+    description: OWNER/REPO that holds the session logs, if not the pull request's own repository
+    default: ""
+  store-token:
+    description: Token that can read the store, if it is another repository
+    default: ""
+  intent:
+    description: Set to true to have Claude check each change against what the user asked for
+    default: "false"
+  anthropic-api-key:
+    description: Claude API key, needed for intent
+    default: ""
+  model:
+    description: Model for intent
+    default: ""
+  toolchain:
+    description: Directories on the runner that replayed commands may read, separated by spaces
+    default: ""
+  timeout:
+    description: Seconds per replayed command
+    default: "120"
+  wait:
+    description: Seconds to wait for a log that is still being uploaded
+    default: "60"
+  strict:
+    description: Set to true to fail the job on drift or when there is no log
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Install the sandbox
+      shell: bash
+      run: |
+        command -v bwrap >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq bubblewrap; } >/dev/null
+        # Ubuntu 24.04 keeps ordinary users from creating the namespaces that the sandbox is made of
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        python3 -m venv --system-site-packages "$RUNNER_TEMP/intentcheck-venv"
+    - name: Install the Claude SDK
+      if: inputs.intent == 'true'
+      shell: bash
+      run: '"$RUNNER_TEMP/intentcheck-venv/bin/pip" install -q "anthropic>=2.25"'
+    - name: Check the pull request
+      shell: bash
+      # Not in the workspace: Python would import modules that the pull request brings along
+      working-directory: ${{ github.action_path }}
+      run: '"$RUNNER_TEMP/intentcheck-venv/bin/python" -m intentcheck.bot'
+      env:
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_STORE: ${{ inputs.store }}
+        INPUT_STORE_TOKEN: ${{ inputs.store-token }}
+        INPUT_INTENT: ${{ inputs.intent }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_WAIT: ${{ inputs.wait }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}

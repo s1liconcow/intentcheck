@@ -9,7 +9,7 @@ from .logs import Session
 from .replay import Replay
 
 SECRET = re.compile(
-    r"(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_\w{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|eyJ[\w-]{10,}\.[\w.-]+"
+    r"(\bsk-[A-Za-z0-9_-]{8,}|gh[pousr]_\w{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|eyJ[\w-]{10,}\.[\w.-]+"
     r"|(?i:(?:token|secret|password|passwd|api_?key|authorization|bearer)\b[\"']?\s*[=: ]\s*[\"']?)[^\s\"']{8,})"
 )
 
@@ -85,12 +85,14 @@ def markdown(r: dict, max_drift_lines: int = 60) -> str:
             out += ["", f"**`{f['path']}`**", f"{fence}diff", shown, fence]
             if more > 0:
                 out.append(f"…and {more} more lines.")
+    if r.get("notes") or r["warnings"]:
+        out += ["", "### Notes"] + [f"- {plain(w)}" for w in (r.get("notes", []) + r["warnings"])[:20]]
     failed = [s for s in r["steps"] if s["status"] == "failed"]
     differs = [s for s in r["steps"] if s["status"] == "differs"]
     if failed or r["unlogged_changes"]:
         out += ["", "### What could not be replayed"]
-        out += [f"- `{one_line(s['command']) or s['id']}`: {s['detail']}" for s in failed[:20]]
-        out += [f"- `{u['path']}` {u['detail']}" for u in r["unlogged_changes"][:20]]
+        out += [f"- `{one_line(s['command']) or s['id']}`: {plain(s['detail'])}" for s in failed[:20]]
+        out += [f"- `{u['path']}` {plain(u['detail'])}" for u in r["unlogged_changes"][:20]]
     counts = Counter(s["status"] for s in r["steps"])
     out += ["", f"<sub>{len(r['steps'])} logged actions: " + ", ".join(f"{v} {k}" for k, v in counts.most_common())
             + (f". Commands that ran differently: {len(differs)}" if differs else "") + ".</sub>", ""]
@@ -100,3 +102,10 @@ def markdown(r: dict, max_drift_lines: int = 60) -> str:
 def one_line(s: str) -> str:
     s = " ".join(s.split()).replace("`", "'")
     return s if len(s) <= 90 else s[:89] + "…"
+
+
+def plain(s: str) -> str:
+    """Model and log text on one line, unable to add markup or notify anyone when posted."""
+    s = " ".join(redact(s).split())
+    s = s if len(s) <= 300 else s[:299] + "\u2026"
+    return re.sub(r"([<>\[\]*_`|\\])", r"\\\1", s).replace("@", "@\u200b")

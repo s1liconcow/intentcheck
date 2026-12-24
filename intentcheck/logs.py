@@ -40,7 +40,7 @@ class Session:
 
 
 def load(paths: list[Path]) -> Session:
-    """Load one session, possibly split over files (subagent transcripts, resumed parts)."""
+    """Load the sessions behind one patch. One session can be split over files (subagent transcripts, resumed parts)."""
     files: list[Path] = []
     for p in paths:
         p = Path(p)
@@ -51,9 +51,10 @@ def load(paths: list[Path]) -> Session:
             files += sorted(p.with_suffix("").rglob("*.jsonl")) if p.with_suffix("").is_dir() else []
     if not files:
         raise ValueError("no .jsonl log files found")
-    rows: list[dict] = []
+    by_agent: dict[str, list[dict]] = {"claude": [], "codex": []}
     warnings: list[str] = []
     for f in dict.fromkeys(files):
+        rows: list[dict] = []
         with open(f, encoding="utf-8") as fh:
             for n, line in enumerate(fh, 1):
                 if not line.strip():
@@ -65,13 +66,21 @@ def load(paths: list[Path]) -> Session:
                     continue
                 if isinstance(row, dict):
                     rows.append(row)
-    codex = any(r.get("type") == "session_meta" for r in rows)
-    claude = any(isinstance(r.get("message"), dict) for r in rows)
-    if codex and claude:
-        raise ValueError("Claude and Codex logs were mixed; pass one session at a time")
-    if not (codex or claude):
+        if any(r.get("type") == "session_meta" for r in rows):
+            by_agent["codex"] += rows
+        elif any(isinstance(r.get("message"), dict) for r in rows):
+            by_agent["claude"] += rows
+    found = [parse(by_agent[k]) for k, parse in (("claude", _claude), ("codex", _codex)) if by_agent[k]]
+    if not found:
         raise ValueError("not a Claude Code or Codex session log")
-    s = _codex(rows) if codex else _claude(rows)
+    s = found[0]
+    for other in found[1:]:  # one PR, worked on with both
+        s.agent += f" and {other.agent}"
+        s.cwd = s.cwd or other.cwd
+        s.prompts += other.prompts
+        s.said += other.said
+        s.actions += other.actions
+        s.warnings += other.warnings
     s.warnings = warnings + s.warnings
     # A stable sort keeps file order for rows without a timestamp
     s.prompts.sort(key=lambda p: p["ts"])

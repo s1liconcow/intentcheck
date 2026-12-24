@@ -132,6 +132,7 @@ class Replayer:
         known = {a.id for a in self.s.actions}
         effects: dict[str, list[dict]] = {}
         loose = []  # recorded changes that belong to no logged action
+        first = min((r["ts"] for r in self.recording if r["type"] == "start"), default="")
         for row in self.recording:
             running = [i for i in row.get("running", []) if i in known]
             if row["type"] == "effect" and row["id"] in known:
@@ -142,7 +143,7 @@ class Replayer:
                 why = {"start": "changed before the session started and was not committed",
                        "between": "changed between two logged actions, not by the agent",
                        "effect": "changed by a tool call that is not in the log"}[row["type"]]
-                loose.append((row["ts"] if row["type"] != "start" else "", SNAPSHOT, row.get("next") or row.get("id") or "start",
+                loose.append((row["ts"] if row["ts"] != first else "", SNAPSHOT, row.get("next") or row.get("id") or "start",
                               row["files"], why))
         loose.sort(key=lambda x: x[0])
 

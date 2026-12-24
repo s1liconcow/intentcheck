@@ -2,19 +2,25 @@
 
 Runs before and after every call that can write files, with the hook's JSON on stdin. It appends to
 <git dir>/intentcheck/<session>.jsonl and never touches the index, the objects or the refs of the repository.
-It must not disturb the agent, so it prints nothing and always exits 0.
+It must not disturb the agent, so it always exits 0, and speaks up only when an upload failed.
 
-This file is run by path from the hook, so it imports nothing from the package.
+With --upload STORE it also saves the session's log and recording to a branch of STORE whenever the agent pushes,
+so that the PR bot can find them.
+
+This file is run by path from the hook, and may be a copy inside another repository, so it imports nothing from
+the package.
 """
 
 import base64
 import fcntl
+import gzip
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,9 +29,19 @@ MATCHER = "Bash|PowerShell|Edit|MultiEdit|Write|NotebookEdit|apply_patch|mcp__.*
 EVENTS = {"claude": ["PreToolUse", "PostToolUse", "PostToolUseFailure"], "codex": ["PreToolUse", "PostToolUse"]}
 
 
-def git(root, *args, env=None) -> bytes:
+LOG_BRANCH = "intentcheck-logs/"
+PUSH = re.compile(r"\bgit\b[^|;&\n]*\spush\b|\bgh\s+pr\s+create\b")
+# Tokens with a known shape. Edits must stay exact to be replayable, so a looser pattern is only used on output
+TOKEN = re.compile(r"\bsk-(?:(?:ant|proj|svcacct|admin)-[\w-]{16,}|[A-Za-z0-9]{32,})|\bgh[pousr]_\w{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}"
+                   r"|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
+ASSIGNED = re.compile(r"(?i)((?:token|secret|password|passwd|api_?key|authorization|bearer)[\"']?\s*[=: ]\s*[\"']?)[^\s\"'\\]{8,}")
+OUTPUT_KEYS = {"stdout", "stderr", "output", "aggregated_output", "formatted_output"}
+
+
+def git(root, *args, env=None, input=None) -> bytes:
     clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    r = subprocess.run(["git", *args], cwd=root, env={**clean, **(env or {})}, capture_output=True, timeout=25)
+    r = subprocess.run(["git", *args], cwd=root, env={**clean, "GIT_TERMINAL_PROMPT": "0", **(env or {})}, input=input,
+                       capture_output=True, timeout=25)
     if r.returncode:
         raise RuntimeError(f"git {args[0]}: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
     return r.stdout
@@ -119,24 +135,139 @@ class Recorder:
             f.write(json.dumps({"type": type_, "ts": now, **row}) + "\n")
 
 
-def install(agent: str, repo: Path) -> Path:
-    """Add the hook to this checkout's agent settings, leaving other hooks alone."""
-    path = repo / (".claude/settings.local.json" if agent == "claude" else ".codex/hooks.json")
-    settings = json.loads(path.read_text()) if path.exists() else {}
+# --- Uploading -------------------------------------------------------------
+
+
+def scrub(value, output=False):
+    """Remove tokens from a log row or a recording row."""
+    if isinstance(value, dict):
+        if isinstance(value.get("content"), str) and "before" in value and "after" in value:  # a recorded file
+            data = base64.b64decode(value["content"]).decode("utf-8", "surrogateescape")
+            clean = TOKEN.sub("[redacted]", data)
+            return value if clean == data else {**value, "content": base64.b64encode(clean.encode("utf-8", "surrogateescape")).decode()}
+        output = output or value.get("type") == "tool_result"
+        return {k: scrub(v, output or k in OUTPUT_KEYS) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub(v, output) for v in value]
+    if isinstance(value, str):
+        value = TOKEN.sub("[redacted]", value)
+        return ASSIGNED.sub(r"\1[redacted]", value) if output else value
+    return value
+
+
+def scrub_lines(files: list[Path]) -> bytes:
+    out = []
+    for f in files:
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.dumps(scrub(json.loads(line)), ensure_ascii=False))
+            except ValueError:
+                continue  # a line that is still being written
+    return gzip.compress("\n".join(out + [""]).encode("utf-8", "replace"), mtime=0)
+
+
+def slug(url: str) -> str:
+    parts = url.rstrip("/").removesuffix(".git").replace(":", "/").split("/")
+    return "/".join(parts[-2:])
+
+
+def log_branch(store: str, repo_slug: str, branch: str) -> str:
+    """Where the logs of a PR branch are kept. A store shared by several repositories keeps them apart."""
+    return LOG_BRANCH + (branch if store == "origin" else f"{repo_slug}/{branch}")
+
+
+def store_url(store: str) -> str:
+    return f"https://github.com/{store}" if re.fullmatch(r"[\w.-]+/[\w.-]+", store) and not Path(store).exists() else store
+
+
+def upload(root: str, store: str, session: str, transcript: Path) -> str | None:
+    """Save a session's log and recording for the PR bot. Returns the branch, or None when there is nothing to do."""
+    try:
+        branch = git(root, "symbolic-ref", "--short", "HEAD").decode().strip()
+    except RuntimeError:
+        return None  # not on a branch, so there is no PR branch to file it under
+    if branch in ("main", "master") or branch.startswith(LOG_BRANCH):
+        return None
+    common = Path(root, git(root, "rev-parse", "--git-common-dir").decode().rstrip("\n"))
+    origin = git(root, "remote", "get-url", "--push", "origin").decode().strip()
+    url = origin if store == "origin" else store_url(store)
+    if Path(root, url).is_dir():
+        url = str(Path(root, url).resolve())
+    ref, name = "refs/heads/" + log_branch(store, slug(origin), branch), safe_name(session)
+    parts = transcript.with_suffix("")
+    files = {f"{name}.log.gz": scrub_lines([transcript] + (sorted(parts.rglob("*.jsonl")) if parts.is_dir() else []))}
+    recording = common / "intentcheck" / f"{name}.jsonl"
+    if recording.is_file():
+        files[f"{name}.recording.gz"] = scrub_lines([recording])
+    meta = {"session": session, "root": root, "branch": branch, "head": git(root, "rev-parse", "HEAD").decode().strip()}
+    files[f"{name}.json"] = json.dumps(meta).encode()
+    with tempfile.TemporaryDirectory(prefix="intentcheck-") as tmp:
+        # In a repository of its own: a push from the user's would add a remote-tracking branch there
+        git(tmp, "init", "-q", "--bare")
+        for entry in git(root, "config", "--local", "--includes", "--null", "--list").decode().split("\0"):
+            key, _, value = entry.partition("\n")
+            if key.startswith(("credential.", "http.", "url.", "core.sshcommand")):
+                git(tmp, "config", "--add", key, value)
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "IntentCheck"), ("EMAIL", "intentcheck@localhost"))}
+        for attempt in range(3):
+            old = git(tmp, "ls-remote", url, ref).decode().split("\t")[0]
+            if old:
+                git(tmp, "fetch", "-q", "--no-tags", url, ref)
+            git(tmp, "read-tree", *(["FETCH_HEAD"] if old else ["--empty"]))
+            for path, data in files.items():
+                blob = git(tmp, "hash-object", "-w", "--stdin", input=data).decode().strip()
+                git(tmp, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+            # One commit without history, so that a deleted log is really gone
+            commit = git(tmp, "commit-tree", git(tmp, "write-tree").decode().strip(), "-m", "Agent session logs", env=who).decode().strip()
+            try:
+                git(tmp, "push", "-q", "--no-verify", f"--force-with-lease={ref}:{old}", url, f"{commit}:{ref}")
+                return ref.removeprefix("refs/heads/")
+            except RuntimeError:  # another session may have saved its log at the same moment
+                if attempt == 2:
+                    raise
+    return None
+
+
+# --- Installing ------------------------------------------------------------
+
+
+def install(agent: str, repo: Path, store: str | None = None, shared: bool = False) -> Path:
+    """Add the hook to this checkout's agent settings, leaving other hooks alone.
+
+    shared puts a copy of the hook and its settings where they can be committed, for teammates and cloud sessions.
+    """
     import shlex
 
-    command = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    folder = ".claude" if agent == "claude" else ".codex"
+    path = repo / folder / ("hooks.json" if agent == "codex" else "settings.json" if shared else "settings.local.json")
+    settings = json.loads(path.read_text()) if path.exists() else {}
+    if shared:
+        copy = repo / folder / "hooks" / "intentcheck.py"
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(__file__, copy)
+        root = '"$CLAUDE_PROJECT_DIR"' if agent == "claude" else '"$(git rev-parse --show-toplevel)"'
+        command = f"python3 {root}/{folder}/hooks/intentcheck.py"
+    else:
+        command = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    ours = re.compile(re.escape(command) + r"( --upload \S+)?")
+    command += f" --upload {shlex.quote(store)}" if store else ""
     for event in EVENTS[agent]:
         groups = settings.setdefault("hooks", {}).setdefault(event, [])
-        if not any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
-            groups.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": command, "timeout": 60}]})
+        for g in list(groups):  # replace what an earlier install wrote
+            kept = [h for h in g.get("hooks", []) if not ours.fullmatch(h.get("command", ""))]
+            if not kept and g.get("hooks"):
+                groups.remove(g)
+            elif kept:
+                g["hooks"] = kept
+        groups.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": command, "timeout": 60}]})
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, indent=2) + "\n")
     return path
 
 
 def main() -> None:
-    recorder = None
+    store = sys.argv[2] if sys.argv[1:2] == ["--upload"] and len(sys.argv) == 3 else None
+    recorder = event = None
     try:
         event = json.load(sys.stdin)
         recorder = Recorder(event)
@@ -147,6 +278,14 @@ def main() -> None:
                 recorder.write("error", detail=f"{type(e).__name__}: {e}"[:500])
         except Exception:
             pass
+    try:
+        command = (event.get("tool_input") or {}).get("command") if store else None
+        if recorder and PUSH.search(" ".join(command) if isinstance(command, list) else command or ""):
+            # Before the push, so that the bot finds the log, and after it for work done in the same command
+            upload(recorder.root, store, event["session_id"], Path(event["transcript_path"]))
+    except Exception as e:
+        if event.get("hook_event_name") != "PreToolUse":
+            print(json.dumps({"systemMessage": f"IntentCheck could not save this session's log: {e}"[:400]}))
 
 
 if __name__ == "__main__":
