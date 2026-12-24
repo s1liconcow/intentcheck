@@ -24,6 +24,7 @@ class Action:
     exit_code: int | None = None
     background: bool = False
     note: str = ""
+    why: str = ""  # the last thing the agent said before acting
 
 
 @dataclass
@@ -31,7 +32,9 @@ class Session:
     agent: str
     id: str = ""
     cwd: str | None = None
-    prompts: list[dict] = field(default_factory=list)  # {ts, text}
+    # What the user asked for: {ts, text, kind: message | plan | answer}
+    prompts: list[dict] = field(default_factory=list)
+    said: list[dict] = field(default_factory=list)  # the agent's own words: {ts, text}
     actions: list[Action] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -72,18 +75,24 @@ def load(paths: list[Path]) -> Session:
     s.warnings = warnings + s.warnings
     # A stable sort keeps file order for rows without a timestamp
     s.prompts.sort(key=lambda p: p["ts"])
+    s.said.sort(key=lambda p: p["ts"])
     s.actions.sort(key=lambda a: a.ts)
     for a in s.actions:
         earlier = [i for i, p in enumerate(s.prompts) if p["ts"] <= a.ts]
         a.prompt = earlier[-1] if earlier else None
+        a.why = next((t["text"] for t in reversed(s.said) if t["ts"] <= a.ts), "")
     return s
 
 
 # --- Claude Code -----------------------------------------------------------
 
+# Text in the user's slot that the user did not write: tool notices, hook output, and the summary
+# the agent writes of its own earlier work when a conversation gets too long
 NOT_A_PROMPT = re.compile(
     r"^\s*<(task-notification|system-reminder|local-command|command-name|command-message|bash-)|^\[Request interrupted"
+    r"|^\w+ hook feedback:|^This session is being continued from a previous conversation"
 )
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 
 
 def _text(content) -> str:
@@ -118,12 +127,18 @@ def _claude(rows: list[dict]) -> Session:
             elif b.get("type") == "tool_result":
                 results.setdefault(b["tool_use_id"], (r, b))
         has_result = any(b.get("type") == "tool_result" for b in blocks)
-        if r["type"] == "user" and not has_result and not r.get("isSidechain") and not r.get("isMeta"):
-            text = _text(content).strip()
-            if text and not NOT_A_PROMPT.match(text):
-                s.prompts.append({"ts": r.get("timestamp", ""), "text": text})
+        if r.get("isSidechain") or r.get("isMeta") or r.get("isCompactSummary"):
+            continue
+        text = REMINDER.sub("", _text(content)).strip()
+        if r["type"] == "assistant":
+            if text:
+                s.said.append({"ts": r.get("timestamp", ""), "text": text})
+        elif not has_result and text and not NOT_A_PROMPT.match(text):
+            s.prompts.append({"ts": r.get("timestamp", ""), "text": text, "kind": "message"})
     for r, b in calls:
         name, inp = b["name"], b.get("input") or {}
+        if not r.get("isSidechain"):
+            _claude_decision(s, name, inp, *results.get(b["id"], ({}, None)))
         if name not in ("Edit", "MultiEdit", "Write", "NotebookEdit", "Bash"):
             if name.startswith("mcp__") or name == "PowerShell":
                 a = Action(b["id"], "unsupported", r.get("timestamp", ""), r.get("cwd"), note=name)
@@ -175,6 +190,26 @@ def _claude(rows: list[dict]) -> Session:
     return s
 
 
+def _claude_decision(s: Session, name: str, inp: dict, row: dict, result: dict | None) -> None:
+    """A plan the user approved, their answer to a question, or what they said when rejecting a call."""
+    if result is None:
+        return
+    ts, res, text = row.get("timestamp", ""), row.get("toolUseResult"), _text(result.get("content")).strip()
+    res = res if isinstance(res, dict) else {}
+    if name == "AskUserQuestion":
+        answers = res.get("answers")
+        if isinstance(answers, dict) and answers:
+            s.prompts.append({"ts": ts, "kind": "answer", "text": "\n".join(f"{q}\n-> {a}" for q, a in answers.items())})
+    elif name == "ExitPlanMode" and not result.get("is_error"):
+        plan = res.get("plan") or inp.get("plan")
+        if plan:
+            s.prompts.append({"ts": ts, "kind": "plan", "text": plan})
+    elif result.get("is_error") and "the user said:" in text:
+        said = text.split("the user said:", 1)[1].strip()
+        if said:
+            s.prompts.append({"ts": ts, "kind": "message", "text": said})
+
+
 # --- Codex -----------------------------------------------------------------
 
 EXIT = re.compile(r"(?:Process exited with code|Exit code:) (-?\d+)")
@@ -213,17 +248,21 @@ def _codex(rows: list[dict]) -> Session:
             if item.get("type") in ("CommandExecution", "FileChange"):
                 done[item["id"]] = (ts, item)
             elif item.get("type") == "UserMessage":
-                prompts_ev.append({"ts": ts, "text": _text(item.get("content")).strip()})
+                prompts_ev.append({"ts": ts, "text": _text(item.get("content")).strip(), "kind": "message"})
         elif t in ("exec_command_end", "patch_apply_end"):
             item = dict(p, type="CommandExecution" if t == "exec_command_end" else "FileChange")
             item.setdefault("status", "completed" if p.get("success", True) else "failed")
             done[p["call_id"]] = (ts, item)
         elif t == "user_message":
-            prompts_ev.append({"ts": ts, "text": p.get("message", "").strip()})
+            prompts_ev.append({"ts": ts, "text": p.get("message", "").strip(), "kind": "message"})
         elif t == "message" and p.get("role") == "user":
             text = _text(p.get("content")).strip()
             if text and not text.startswith(("<", "# AGENTS.md")):
-                prompts_msg.append({"ts": ts, "text": text})
+                prompts_msg.append({"ts": ts, "text": text, "kind": "message"})
+        elif t == "message" and p.get("role") == "assistant":
+            text = _text(p.get("content")).strip()
+            if text:
+                s.said.append({"ts": ts, "text": text})
     s.prompts = [p for i, p in enumerate(prompts_ev or prompts_msg)
                  if p["text"] and (i == 0 or p["text"] != (prompts_ev or prompts_msg)[i - 1]["text"])]
 

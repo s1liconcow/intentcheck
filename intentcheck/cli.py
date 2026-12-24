@@ -3,9 +3,10 @@ import json
 import shutil
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
-from . import compare, logs, record, report
+from . import compare, intent, logs, record, report
 from .replay import Replayer, git, load_recording
 
 
@@ -24,6 +25,11 @@ def main(argv=None) -> int:
     c.add_argument("--timeout", type=int, default=120, help="seconds per command (default: 120)")
     c.add_argument("--toolchain", action="append", default=[], metavar="DIR",
                    help="extra read-only directory for the sandbox, its bin/ goes on PATH (repeatable)")
+    c.add_argument("--intent", action="store_true", help="have Claude check each change against what the user asked for")
+    c.add_argument("--model", default="claude-opus-5-6", help="model for --intent (default: %(default)s)")
+    c.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"], help="effort for --intent")
+    c.add_argument("--intent-prompt", type=Path, metavar="FILE", help="write what the model would be asked, and don't ask it")
+    c.add_argument("--intent-answer", type=Path, metavar="FILE", help="use verdicts from this file, in the same JSON format")
     c.add_argument("--json", type=Path, help="also write the full result here")
     c.add_argument("--keep", type=Path, help="keep the rebuilt workspace in this new directory")
     c.add_argument("-v", "--verbose", action="store_true")
@@ -40,6 +46,9 @@ def main(argv=None) -> int:
         return check(a)
     except (ValueError, RuntimeError, OSError) as e:
         print(f"intentcheck: {e}", file=sys.stderr)
+        return 2
+    except Exception:  # a crash must not look like drift, which is exit code 1
+        traceback.print_exc()
         return 2
 
 
@@ -63,13 +72,32 @@ def check(a) -> int:
 
         replay = Replayer(session, a.repo, base, state, a.mount, not a.no_shell, a.timeout, a.toolchain,
                           compare.pr_paths(a.repo, base, head), recording).run(progress)
-        result = report.build(session, replay, compare.compare(replay, a.repo, base, head), base, head)
+        files = compare.compare(replay, a.repo, base, head)
+        result = report.build(session, replay, files, base, head)
+        failed = None
+        if a.intent or a.intent_prompt or a.intent_answer:
+            case = intent.collect(session, replay, files, base, head)
+            if a.intent_prompt:
+                a.intent_prompt.write_text("\n\n=====\n\n".join([intent.SYSTEM] + [intent.prompt(case, b) for b in intent.batches(case)]))
+            try:
+                if a.intent_answer:
+                    result["intent"] = intent.settle(case, [intent.read_answer(a.intent_answer.read_text())])
+                    result["intent"]["judge"] = f"the file {a.intent_answer.name}"
+                elif a.intent and not a.intent_prompt:
+                    result["intent"] = intent.settle(case, intent.ask_claude(case, a.model, a.effort) if case["requests"] else [])
+                    result["intent"]["judge"] = a.model
+            except (ValueError, RuntimeError, OSError) as e:  # the replay is still worth reporting
+                failed = e
     finally:
         if not a.keep:
             shutil.rmtree(state, ignore_errors=True)
     if a.json:
         a.json.write_text(json.dumps(result, indent=1))
     print(report.markdown(result))
+    if "intent" in result:
+        print(intent.markdown(result["intent"]))
+    if failed:
+        raise RuntimeError(f"the changes were not checked against the requests: {failed}")
     return 1 if result["verdict"] == "drift" else 0
 
 

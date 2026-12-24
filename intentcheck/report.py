@@ -35,7 +35,7 @@ def build(session: Session, replay: Replay, files: list[FileResult], base: str, 
         "files": [asdict(f) for f in files],
         "unlogged_changes": replay.unlogged,
         "steps": [dict(asdict(s), command=redact(s.command), detail=redact(s.detail)) for s in replay.steps],
-        "prompts": [redact(p["text"]) for p in session.prompts],
+        "requests": [dict(p, text=redact(p["text"])) for p in session.prompts],
         "warnings": session.warnings,
     }
 

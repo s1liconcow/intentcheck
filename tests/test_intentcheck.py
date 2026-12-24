@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from intentcheck import compare, logs, record, report
+from intentcheck import cli, compare, intent, logs, record, report
 from intentcheck.patches import PatchError, apply_chunks, apply_unified, parse_apply_patch
 from intentcheck.replay import Replayer, load_recording
 from intentcheck.sandbox import Sandbox
@@ -74,13 +74,13 @@ class RealFormats(Case):
     def test_claude(self):
         r = self.check(FIX / "claude.jsonl", self.commit(self.PATCH))
         self.assertEqual(r["verdict"], "reproduced")
-        self.assertEqual(r["prompts"], ["Fix add and add a test"])
+        self.assertEqual([p["text"] for p in r["requests"]], ["Fix add and add a test"])
         self.assertEqual(r["added_lines_backed_by"], {"command": 2, "edit": 3})
 
     def test_codex(self):
         r = self.check(FIX / "codex.jsonl", self.commit(self.PATCH))
         self.assertEqual(r["verdict"], "reproduced")
-        self.assertEqual(r["prompts"], ["Fix add and add a test"])
+        self.assertEqual([p["text"] for p in r["requests"]], ["Fix add and add a test"])
 
     def test_codex_without_completion_events(self):
         rows = [json.loads(l) for l in (FIX / "codex.jsonl").read_text().splitlines()]
@@ -242,6 +242,151 @@ class Recording(Case):
         self.assertEqual(once, f.read_text())
         s = json.loads(once)
         self.assertEqual((s["model"], len(s["hooks"]["PreToolUse"]), len(s["hooks"]["PostToolUseFailure"])), ("m", 2, 1))
+
+
+def verdict(id_, verdict_, request=None, quote=None, extras=()):
+    return {"id": id_, "verdict": verdict_, "request": request, "quote": quote, "reason": "r", "extras": list(extras)}
+
+
+class Intent(Case):
+    CASE = {"requests": [{"id": "R1", "kind": "message", "text": "Fix the  \u2018add\u2019 function"}],
+            "hunks": [{"id": f"H{i}", "path": "f", "start": 10, "end": 20, "from_session": True, "note": "", "agent_said": "",
+                       "diff": "x"} for i in (1, 2, 3)]}
+
+    def test_links_without_a_real_quote_are_thrown_out(self):
+        r = intent.settle(self.CASE, [{"missing": [{"request": "R1", "quote": "add tests", "what": "tests"}], "hunks": [
+            verdict("H1", "requested", "R1", "fix the 'add' function."), verdict("H2", "requested", "R1", "refactor it"),
+            verdict("H9", "requested", "R1", "fix")]}])
+        self.assertEqual([h["verdict"] for h in r["hunks"]], ["requested", "unclear", "unclear"])
+        self.assertEqual(r["missing"], [])
+
+    def test_short_or_foreign_quotes_do_not_count(self):
+        r = intent.settle(self.CASE, [{"missing": [], "hunks": [
+            verdict("H1", "supporting", "R1", " "), verdict("H2", "supporting", "R7", "fix the"), verdict("H3", "supporting")]}])
+        self.assertEqual({h["verdict"] for h in r["hunks"]}, {"unclear"})
+
+    def test_extras_must_lie_in_the_hunk(self):
+        e = lambda a, b: {"start": a, "end": b, "reason": "r"}
+        r = intent.settle(self.CASE, [{"missing": [], "hunks": [verdict("H1", "unrequested", extras=[e(12, 13), e(1, 5)])]}])
+        self.assertEqual(r["hunks"][0]["extras"], [e(12, 13)])
+
+    def test_missing_needs_every_batch_to_agree(self):
+        m = {"request": "R1", "quote": "fix the", "what": "w"}
+        self.assertEqual(intent.settle(self.CASE, [{"missing": [m], "hunks": []}, {"missing": [], "hunks": []}])["missing"], [])
+        self.assertEqual(intent.settle(self.CASE, [{"missing": [m], "hunks": []}] * 2)["missing"], [m])
+        other = {"request": "R1", "quote": "'add' function", "what": "w"}
+        self.assertEqual(intent.settle(self.CASE, [{"missing": [m, other], "hunks": []}, {"missing": [other], "hunks": []}])["missing"], [other])
+
+    def test_report_text_can_not_add_markup_or_mentions(self):
+        out = intent.plain("</details> @someone [x](http://y) `z`\nnext")
+        self.assertNotIn("</details>", out)
+        self.assertNotIn("@someone", out)
+        self.assertNotIn("\n", out)
+
+    def test_malformed_verdicts_are_refused(self):
+        for text in ("[]", '{"hunks": []}', '{"hunks": [{"id": "H1", "verdict": "fine"}], "missing": []}'):
+            with self.assertRaises(ValueError):
+                intent.read_answer(text)
+
+    def test_the_replay_is_reported_when_judging_fails(self):
+        import contextlib
+        import io
+        head = self.commit({"calc.py": FIXED})
+        f, bad, out = self.dir / "log.jsonl", self.dir / "bad.json", io.StringIO()
+        f.write_text("".join(json.dumps(r) + "\n" for r in claude(Drift.EDIT)))
+        bad.write_text("[]")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["check", str(f), "--repo", str(self.repo), "--base", self.base, "--head", head, "--intent-answer", str(bad)])
+        self.assertEqual(code, 2)
+        self.assertIn("calc.py", out.getvalue())
+
+    def test_split_covers_every_line_once(self):
+        n = 741
+        body = "".join(f"+{'' if i % 50 == 0 else i}\n" for i in range(1, n + 1))
+        parts = intent.split(f"@@ -0,0 +1,{n} @@\n{body}")
+        self.assertEqual("\n".join(p[0].split("\n", 1)[1] for p in parts) + "\n", body)
+        self.assertEqual([p[1] for p in parts], [1 + sum(q[2] for q in parts[:i]) for i in range(len(parts))])
+        self.assertEqual(sum(p[2] for p in parts), n)
+
+    def test_hunks_know_their_action_and_request(self):
+        rows = claude(Drift.EDIT)
+        rows.insert(1, {"type": "assistant", "timestamp": "0b", "message": {"content": [{"type": "text", "text": "Fixing add."}]}})
+        head = self.commit({"calc.py": FIXED, "other.py": "x\n"})
+        f = self.dir / "log.jsonl"
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        s = logs.load([f])
+        rep = Replayer(s, self.repo, self.base, Path(tempfile.mkdtemp(dir=self.dir))).run()
+        case = intent.collect(s, rep, compare.compare(rep, self.repo, self.base, head), self.base, head)
+        self.assertEqual([(h["path"], h["after_request"], h["from_session"], h["agent_said"]) for h in case["hunks"]],
+                         [("calc.py", "R1", True, "Fixing add."), ("other.py", None, False, "")])
+
+    def test_what_counts_as_a_request(self):
+        user = lambda ts, text, **kw: {"type": "user", "timestamp": ts, "message": {"content": text}, **kw}
+        rows = [user("0", "Do A<system-reminder>x</system-reminder>"), user("1", "Stop hook feedback:\ncommit"),
+                user("2", "This session is being continued from a previous conversation that ran out"), user("3", "x", isMeta=True)]
+        for i, (tool, res, content, err) in enumerate([
+                ("ExitPlanMode", {"plan": "Plan B"}, "approved", False), ("ExitPlanMode", {"plan": "no"}, "rejected, the user said:\nuse C", True),
+                ("AskUserQuestion", {"answers": {"Which?": "D"}}, "ok", False), ("Edit", "Error", "rejected, the user said:\nnot there", True)]):
+            rows += [{"type": "assistant", "timestamp": f"{i + 4}a", "message": {"content": [{"type": "tool_use", "id": f"q{i}", "name": tool, "input": {}}]}},
+                     {"type": "user", "timestamp": f"{i + 4}b", "toolUseResult": res,
+                      "message": {"content": [{"type": "tool_result", "tool_use_id": f"q{i}", "is_error": err, "content": content}]}}]
+        f = self.dir / "log.jsonl"
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual([(p["kind"], p["text"]) for p in logs.load([f]).prompts],
+                         [("message", "Do A"), ("plan", "Plan B"), ("message", "use C"), ("answer", "Which?\n-> D"), ("message", "not there")])
+
+
+class ClaudeCall(unittest.TestCase):
+    """The real SDK against a local server that plays the API."""
+
+    def ask(self, *replies):
+        try:
+            import anthropic
+        except ImportError:
+            self.skipTest("the Anthropic SDK is not installed")
+        import http.server
+        import threading
+
+        seen, replies = [], list(replies)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+                stop, text = replies.pop(0)
+                msg = {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": [], "stop_reason": None,
+                       "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                events = [{"type": "message_start", "message": msg},
+                          {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                          {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+                          {"type": "content_block_stop", "index": 0},
+                          {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}},
+                          {"type": "message_stop"}]
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                for e in events:
+                    self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = anthropic.Anthropic(api_key="test", base_url=f"http://127.0.0.1:{server.server_port}",
+                                     http_client=anthropic.DefaultHttpxClient(trust_env=False))
+        return intent._ask(client, "hello", "claude-opus-5-6", "medium"), seen
+
+    def test_retries_a_schema_failure_once(self):
+        got, seen = self.ask(("schema_enforcement_failed", "{"), ("end_turn", '{"hunks": [], "missing": []}'))
+        self.assertEqual(got, {"hunks": [], "missing": []})
+        self.assertEqual((len(seen), seen[0]["output_config"]["effort"], seen[0]["fallbacks"]), (2, "medium", "default"))
+
+    def test_refusal_and_cut_off_are_errors(self):
+        for stop in ("refusal", "max_tokens"):
+            with self.assertRaisesRegex(RuntimeError, stop):
+                self.ask((stop, "{"))
 
 
 class Isolation(Case):
